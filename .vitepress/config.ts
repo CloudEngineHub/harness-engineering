@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitepress'
+import { defineConfig, type HeadConfig } from 'vitepress'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,24 +10,21 @@ import {
   buildSidebar,
   collectPages,
   collectPublishedPages,
-  computeStats,
   findForbiddenSymlinks,
   mapMarkdownLinks,
   SITE_HOST,
 } from './sidebar.mjs'
 // @ts-ignore — 首页文案唯一事实源（HomeArchive.vue 消费同一模块）
 import { HOME_TITLE, homeMarkdown } from './theme/home-copy.mjs'
+// @ts-ignore — 与首页数据加载器共用构建期数据
+import { computeHomeData, readingTime } from './theme/home-data.mjs'
+import { createShareCards } from './share-cards.mjs'
 
 const HOST = SITE_HOST
 const REPO_URL = 'https://github.com/deusyu/harness-engineering'
 const RAW_URL = 'https://raw.githubusercontent.com/deusyu/harness-engineering/main'
 const SITE_TITLE = 'Harness Engineering'
 const SITE_DESC = '驭缰工程中文学习档案——概念笔记、独立思考、系统性翻译与实践记录'
-// 全站默认分享图：public/og.png 按演示稿封面页（works/harness-engineering-intro-deck/deck）
-// 的版式在 1200×630 画布上原生重排（标签放在曲线不经过的一侧，去掉快照日期），
-// 是真实文件（C14 禁 symlink）。
-const OG_IMAGE = `${HOST}/og.png`
-const OG_IMAGE_ALT = '驭缰工程 · Harness Engineering 学习档案——人类掌舵，智能体执行'
 const AUTHOR = { '@type': 'Person', name: 'deusyu', url: 'https://github.com/deusyu' }
 const DESC_MAX = 160
 
@@ -59,6 +56,20 @@ if (forbiddenSymlinks.length) {
   throw new Error(
     `symlinks are forbidden in this repo (they can leak external files into the published site): ${forbiddenSymlinks.join(', ')}`
   )
+}
+
+// 内置 404 和开发模式使用兼容地址，静态页面各自引用带内容指纹的图片。
+const cards = createShareCards()
+function shareTags({ url, alt }: { url: string; alt: string }): HeadConfig[] {
+  return [
+    ['meta', { property: 'og:image', content: url }],
+    ['meta', { property: 'og:image:type', content: 'image/png' }],
+    ['meta', { property: 'og:image:width', content: '1200' }],
+    ['meta', { property: 'og:image:height', content: '630' }],
+    ['meta', { property: 'og:image:alt', content: alt }],
+    ['meta', { name: 'twitter:image', content: url }],
+    ['meta', { name: 'twitter:image:alt', content: alt }],
+  ]
 }
 
 // git 跟踪集：只有跟踪中的目标才配改写成 GitHub/raw 链接——本地存在但未跟踪
@@ -180,6 +191,56 @@ export default defineConfig({
   markdown: {
     image: { lazy: true },
     config(md) {
+      // Some documents only declare a frontmatter title. Generate the same H1 for
+      // the static page, the local search index and client-side navigation.
+      md.core.ruler.after('inline', 'ha_document_title', (state) => {
+        const { relativePath, frontmatter } = state.env
+        const title = frontmatter?.title
+        if (!relativePath || relativePath === 'index.md' || typeof title !== 'string' ||
+            (frontmatter.layout && frontmatter.layout !== 'doc') ||
+            state.tokens.some(t => t.type === 'heading_open' && t.tag === 'h1')) return
+        const open = new state.Token('heading_open', 'h1', 1)
+        const inline = new state.Token('inline', '', 0)
+        const text = new state.Token('text', '', 0)
+        text.content = inline.content = title
+        inline.children = [text]
+        const close = new state.Token('heading_close', 'h1', -1)
+        state.tokens.unshift(open, inline, close)
+      })
+
+      // Preserve the author's numbering throughout a document, including an
+      // unnumbered introduction or appendix. Don't change outline text or slugs.
+      md.core.ruler.push('ha_heading_layout', (state) => {
+        const sections = []
+        let numbered = false
+        for (const [i, token] of state.tokens.entries()) {
+          if (token.type !== 'heading_open' || !/^h[123]$/.test(token.tag)) continue
+          const children = state.tokens[i + 1]?.children
+          const first = children?.[0]
+          if (token.tag === 'h2') {
+            sections.push(token)
+            const label = children?.find(child => child.type === 'text')?.content ?? ''
+            if (/^\s*(?:\d{1,2}(?:[.．、]|\s)|[一二三四五六七八九十]+、)/u.test(label)) numbered = true
+          }
+
+          // A trailing English term gets its own line on narrow screens.
+          if (!children || first?.type !== 'text' || !/\p{Script=Han}/u.test(first.content)) continue
+          const match = first.content.match(/（[A-Za-z][\w.,&-]* [\w.,& -]+）$/u)
+          if (!match?.index) continue
+          const start = new state.Token('html_inline', '', 0)
+          start.content = '<span class="book-term">'
+          const term = new state.Token('text', '', 0)
+          term.content = match[0]
+          const end = new state.Token('html_inline', '', 0)
+          end.content = '</span>'
+          first.content = first.content.slice(0, match.index)
+          children.splice(1, 0, start, term, end)
+        }
+        if (numbered) {
+          for (const heading of sections) heading.attrJoin('class', 'author-numbered')
+        }
+      })
+
       // 构建期链接改写：相对链接若指向站点未发布的目标（AGENTS.md、源码文件、
       // 目录……），改写为 GitHub 链接，内容在站点与 GitHub 两个语境下都可读；
       // 指向的目录若有已发布的 README，则直接路由到站内该页。改写发生在 parse
@@ -218,26 +279,25 @@ export default defineConfig({
     // 不可达时回退系统宋体（Songti SC / STSong）。
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
-    ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@600;700;900&display=swap' }],
-    ['meta', { name: 'theme-color', content: '#f5f1e8' }],
+    ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;500;600;700&display=swap' }],
+    ['meta', { name: 'theme-color', content: '#ffffff', media: '(prefers-color-scheme: light)' }],
+    ['meta', { name: 'theme-color', content: '#151c27', media: '(prefers-color-scheme: dark)' }],
     ['meta', { property: 'og:site_name', content: SITE_TITLE }],
     ['meta', { property: 'og:locale', content: 'zh_CN' }],
-    ['meta', { property: 'og:image', content: OG_IMAGE }],
-    ['meta', { property: 'og:image:width', content: '1200' }],
-    ['meta', { property: 'og:image:height', content: '630' }],
-    ['meta', { property: 'og:image:alt', content: OG_IMAGE_ALT }],
+    ...shareTags(cards.fallback),
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:site', content: '@0xdeusyu' }],
-    ['meta', { name: 'twitter:image', content: OG_IMAGE }],
-    ['meta', { name: 'twitter:image:alt', content: OG_IMAGE_ALT }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: `${SITE_TITLE} RSS`, href: `${HOST}/feed.xml` }],
   ],
 
-  transformPageData(pageData) {
+  async transformPageData(pageData) {
     const fm = pageData.frontmatter
     const cleanPath = pageData.relativePath.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '')
     const url = pageUrl(`/${cleanPath}`)
     const isHome = pageData.relativePath === 'index.md'
+    const image = process.env.NODE_ENV === 'production' && pageData.relativePath !== '404.md'
+      ? await cards.render(pageData)
+      : cards.fallback
     // 写回 pageData.description，<meta name="description"> 与 og:description 同源。
     pageData.description = pageDescription(fm)
     fm.head ??= []
@@ -248,6 +308,7 @@ export default defineConfig({
       ['meta', { property: 'og:description', content: pageData.description }],
       ['meta', { property: 'og:url', content: url }],
       ['meta', { property: 'og:type', content: isHome ? 'website' : 'article' }],
+      ...shareTags(image),
     )
     if (isHome) {
       fm.head.push(
@@ -259,7 +320,7 @@ export default defineConfig({
           url: `${HOST}/`,
           description: SITE_DESC,
           inLanguage: 'zh-CN',
-          image: OG_IMAGE,
+          image: image.url,
           publisher: AUTHOR,
         })
       )
@@ -279,7 +340,7 @@ export default defineConfig({
           url,
           mainEntityOfPage: url,
           inLanguage: 'zh-CN',
-          image: OG_IMAGE,
+          image: image.url,
           ...(pageData.lastUpdated ? { dateModified: new Date(pageData.lastUpdated).toISOString() } : {}),
           author: AUTHOR,
           translator: AUTHOR,
@@ -289,24 +350,12 @@ export default defineConfig({
         })
       )
     }
-    // 构建时估算阅读时长（中文按字数计），供 DocMeta 文档页头使用。
-    if (pageData.relativePath !== 'index.md') {
-      try {
-        const raw = fs
-          .readFileSync(assertContentFile(pageData.relativePath), 'utf8')
-          .replace(/^---[\s\S]*?\n---/, '')
-          .replace(/```[\s\S]*?```/g, '')
-        const cjk = (raw.match(/[\u4e00-\u9fff]/g) ?? []).length
-        const words = (raw.match(/[A-Za-z0-9]+/g) ?? []).length
-        pageData.frontmatter.haReadingTime = Math.max(1, Math.round((cjk + words * 1.5) / 400))
-      } catch {
-        /* 文件不可读时跳过阅读时长 */
-      }
+    if (!isHome && pageData.relativePath !== '404.md') {
+      fm.haReadingTime = readingTime(pageData.relativePath)
     }
   },
 
   themeConfig: {
-    logo: '/favicon.svg',
     siteTitle: '驭缰工程',
 
     nav: [
@@ -320,7 +369,12 @@ export default defineConfig({
     // 侧边栏由 .vitepress/sidebar.mjs 从文件系统生成（C14 守卫），不手写。
     sidebar: buildSidebar(),
 
-    outline: { label: '本页目录 · ON THIS PAGE', level: [2, 3] },
+    outline: { label: '本页目录', level: [2, 3] },
+    sidebarMenuLabel: '全站目录',
+    returnToTopLabel: '回到顶部',
+    darkModeSwitchLabel: '深色模式',
+    darkModeSwitchTitle: '切换到深色模式',
+    lightModeSwitchTitle: '切换到浅色模式',
 
     search: {
       provider: 'local',
@@ -330,6 +384,8 @@ export default defineConfig({
           modal: {
             noResultsText: '未找到相关结果',
             resetButtonTitle: '清除查询条件',
+            displayDetails: '切换正文摘录',
+            backButtonTitle: '关闭搜索',
             footer: { selectText: '选择', navigateText: '切换', closeText: '关闭' },
           },
         },
@@ -340,8 +396,9 @@ export default defineConfig({
 
     footer: {
       message:
-        '人类掌舵，智能体执行 · Released under the MIT License<br>同系列：<a href="https://translate.dyu.sh/">translate-book 中文导读</a>',
-      copyright: 'Copyright © 2026 deusyu',
+        '人类掌舵，智能体执行<span class="rights">原创内容以 MIT 许可发布；<span>译文版权归原作者，仅供学习交流</span></span>' +
+        '<span class="series">同系列 · <a href="https://translate.dyu.sh/">translate-book 中文导读</a></span>',
+      copyright: 'Copyright © 2026 <a href="https://github.com/deusyu" target="_blank" rel="noopener noreferrer" aria-label="deusyu 的 GitHub 主页">deusyu</a>',
     },
 
     lastUpdated: { text: '最后更新于' },
@@ -356,7 +413,7 @@ export default defineConfig({
   },
 
   /**
-   * 构建尾钩子（Node 标准库实现，零运行时依赖）：
+   * 构建尾钩子（分享图和以下各项均为静态产物）：
    *   1. 每个内容页生成同路径 .md 纯文本副本（URL + `.md` 即得）；
    *   2. /llms.txt 与 /llms-full.txt —— 面向智能体的站点索引与全文（llms.txt 约定）;
    *   3. /feed.xml —— RSS 2.0，条目时间取自 git 提交历史。
@@ -365,7 +422,8 @@ export default defineConfig({
     const out = siteConfig.outDir
     const pages = collectPages() // 侧栏内容页：llms 分组索引与 RSS 用
     const published = collectPublishedPages() // 发布全集（含首页与附属页）：md 副本与全文用
-    const stats = computeStats()
+    cards.write(out, published)
+    const stats = computeHomeData()
 
     // 首页的 Markdown 版本由 home-copy.mjs（与 HomeArchive.vue 同源）生成——
     // index.md 源文件只是组件壳，直接复制对机器不可读。副本带 frontmatter；

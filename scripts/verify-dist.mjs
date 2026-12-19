@@ -1,5 +1,5 @@
 /**
- * 构建产物契约校验（C14 在产物侧的延伸）—— 对 .vitepress/dist 断言五件事：
+ * 构建产物契约校验（C14 在产物侧的延伸）—— 对 .vitepress/dist 断言七件事：
  *
  *   1. 页面一一对应：dist 中的 .html 页面集合与发布页面模型
  *      （sidebar.mjs collectPublishedPages）完全一致。多出的页面意味着源目录
@@ -10,16 +10,21 @@
  *      ——改写管线漏掉的断链在这里现形。
  *   4. dist 内不得存在任何 symlink（防止上传产物间接携带仓库外文件）。
  *   5. 智能体出口存在：llms.txt / llms-full.txt / feed.xml / sitemap.xml。
+ *   6. 正式主题直接出现在静态页面中，首页推荐和机器可读副本一致，产物不含预览控件。
+ *   7. 分享图元数据、文件指纹和 PNG 尺寸一致，/og.png 保留首页图片的兼容副本。
  *
  * 用法：npm run docs:build && node scripts/verify-dist.mjs
  * CI 在 build 与 upload 之间调用；任何断言失败都以非零码阻断部署。
  */
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { computeHomeData } from '../.vitepress/theme/home-data.mjs'
+import { homeCopy } from '../.vitepress/theme/home-copy.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const { collectPublishedPages, SITE_HOST } = await import(
+const { collectPages, collectPublishedPages, SITE_HOST } = await import(
   new URL('../.vitepress/sidebar.mjs', import.meta.url).href
 )
 // 独立解析路径：校验器用 VitePress 自带的 markdown 渲染器（生产站点同款）提取
@@ -43,6 +48,7 @@ expected.add('404.html')
 
 const actual = []
 const symlinks = []
+const previewOnly = /\bpreview-control\b|(?:\?|&(?:amp;)?)ui=sea-3\b/
 const walk = (dir) => {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const abs = path.join(dir, ent.name)
@@ -52,6 +58,9 @@ const walk = (dir) => {
     }
     if (ent.isDirectory()) walk(abs)
     else if (ent.name.endsWith('.html')) actual.push(path.relative(DIST, abs))
+    else if (/\.(js|css)$/.test(ent.name) && previewOnly.test(fs.readFileSync(abs, 'utf8'))) {
+      problems.push(`local design preview leaked into ${path.relative(DIST, abs)}`)
+    }
   }
 }
 walk(DIST)
@@ -66,10 +75,138 @@ for (const h of expected) {
   if (h !== '404.html' && !actualSet.has(h)) problems.push(`page missing from dist: ${h}`)
 }
 
+const MD = await createMarkdownRenderer(path.resolve(HERE, '..'))
+
+// 直接读 SSR 结果，避免内联脚本中的页面数据被误认成可见的正文。附属页不强制带阅读工具。
+const articles = new Set(collectPages().map(htmlOf))
+const mdFile = path.join(DIST, 'index.md')
+const homeMd = fs.existsSync(mdFile)
+  ? fs.readFileSync(mdFile, 'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '').trim()
+  : ''
+for (const file of actual) {
+  const source = fs.readFileSync(path.join(DIST, file), 'utf8')
+  const html = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+  if (previewOnly.test(source)) problems.push(`local design preview leaked into ${file}`)
+  checkShareCard(file, source, html)
+  if (articles.has(file)) {
+    if (!/class="[^"]*\bbook-head\b/.test(html)) problems.push(`reader missing from static article: ${file}`)
+    if (html.match(/<h1\b/g)?.length !== 1) problems.push(`expected a single static article title: ${file}`)
+  }
+  if (file === 'index.html') checkHome(source, html)
+}
+
+function checkShareCard(file, source, html) {
+  // 只查静态 head，排除正文示例和内联页面数据。
+  const tags = html.split('</head>', 1)[0].match(/<meta\b[^>]*>/gi) ?? []
+  const meta = (key) => {
+    const attr = key.startsWith('og:') ? 'property' : 'name'
+    const matches = tags.filter((tag) => tag.includes(` ${attr}="${key}"`))
+    const value = matches[0]?.match(/\scontent="([^"]*)"/)?.[1] ?? ''
+    if (matches.length !== 1 || !value.trim()) problems.push(`expected one nonempty ${key} in ${file}`)
+    return value
+  }
+  const image = meta('og:image')
+  if (meta('og:image:type') !== 'image/png' ||
+      !tags.find(tag => tag.includes('property="og:image'))?.includes('property="og:image"')) {
+    problems.push(`og:image must precede its PNG attributes in ${file}`)
+  }
+  if (image !== meta('twitter:image')) problems.push(`share image URLs disagree in ${file}`)
+  const alt = meta('og:image:alt')
+  if (alt !== meta('twitter:image:alt')) problems.push(`share image alt texts disagree in ${file}`)
+  if (meta('og:image:width') !== '1200' || meta('og:image:height') !== '630') {
+    problems.push(`incorrect share image dimensions in ${file}`)
+  }
+  const head = source.split('</head>', 1)[0]
+  for (const [, json] of head.matchAll(/<script\b[^>]*\btype="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      if (JSON.parse(json).image !== image) problems.push(`JSON-LD image mismatch in ${file}`)
+    } catch {
+      problems.push(`invalid JSON-LD in ${file}`)
+    }
+  }
+
+  if (file === '404.html') {
+    if (image !== `${SITE_HOST}/og.png`) problems.push('404 must use the homepage share image')
+    return
+  }
+  if (file !== 'index.html') {
+    const title = meta('og:title').replace(/ \| Harness Engineering$/, '')
+    if (!alt.includes(title)) problems.push(`share image alt missing full title in ${file}`)
+  }
+  const rel = image.startsWith(`${SITE_HOST}/`) ? image.slice(SITE_HOST.length + 1) : ''
+  const hash = rel.match(/^og\/([0-9a-f]{16})\.png$/)?.[1]
+  if (!hash) {
+    problems.push(`invalid share image URL in ${file}: ${image}`)
+    return
+  }
+  if (symlinks.includes('og') || symlinks.includes(rel)) return // walk 已报错，不读取链接目标
+  const target = path.join(DIST, rel)
+  if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) {
+    problems.push(`missing share image for ${file}: ${rel}`)
+    return
+  }
+  const bytes = fs.readFileSync(target)
+  // PNG 文件签名、首个 IHDR 块的长度与类型、宽高。
+  if (bytes.length < 33 || bytes.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452' ||
+      bytes.readUInt32BE(16) !== 1200 || bytes.readUInt32BE(20) !== 630) {
+    problems.push(`expected a 1200×630 PNG for ${file}: ${rel}`)
+  }
+  if (createHash('sha256').update(bytes).digest('hex').slice(0, 16) !== hash) {
+    problems.push(`share image fingerprint mismatch for ${file}: ${rel}`)
+  }
+  if (file === 'index.html') {
+    const alias = path.join(DIST, 'og.png')
+    if (!fs.lstatSync(alias, { throwIfNoEntry: false })?.isFile() || !bytes.equals(fs.readFileSync(alias))) {
+      problems.push('og.png must be a copy of the homepage share image')
+    }
+  }
+}
+
+function checkHome(source, html) {
+  const { hero, reading, shift } = homeCopy(computeHomeData())
+  const plain = (s) => MD.utils.unescapeAll(s.replace(/<[^>]*>/g, '')).replace(/\s+/g, '')
+  const headings = html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/g) ?? []
+  const title = homeMd.match(/^# (.+)$/m)?.[1] ?? ''
+  if (headings.length !== 1 || !title.includes(hero.titleBrand) || plain(headings[0]) !== plain(title)) {
+    problems.push('homepage must have one branded h1 matching index.md')
+  }
+  for (const tag of ['rel="canonical"', 'type="application/ld+json"']) {
+    if (!source.includes(tag)) problems.push(`homepage SEO metadata missing: ${tag}`)
+  }
+  const footer = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer>/)?.[0] ?? ''
+  if (
+    !/href="https:\/\/github\.com\/deusyu\/?"/.test(footer) ||
+    !/href="https:\/\/translate\.dyu\.sh\/?"/.test(footer) ||
+    !footer.includes('MIT') || !/©|&copy;|copyright/i.test(footer)
+  ) {
+    problems.push('homepage footer missing GitHub profile, related project or copyright notice')
+  }
+  const rows = html.match(/<a\b[^>]*class="[^"]*\breading-row\b[^"]*"[^>]*>[\s\S]*?<\/a>/g) ?? []
+  const cover = html.match(/<a\b[^>]*class="seascape"[^>]*>\s*<img\b[^>]*src="(\/assets\/[^"]+)"/)?.[1]
+  if (!cover || !fs.existsSync(path.join(DIST, cover))) problems.push('homepage cover asset missing')
+  if (!rows.length || rows.length !== reading.items.length) problems.push('homepage recommendations missing')
+  if (!plain(html).includes(plain(hero.lede)) || !homeMd.includes(hero.lede)) problems.push('homepage lead differs')
+  // 两种流程在 HTML 和 Markdown 中都应紧跟导语，步骤顺序一致。
+  const note = `${shift.noteLead}${shift.noteEm}，${shift.noteTail}`
+  const flows = shift.columns.map(({ label, steps }) => [label, steps.join(' → ')])
+  const comparison = note + flows.map(([label, steps]) => label + steps).join('')
+  const comparisonMd = [note, '', ...flows.map(([label, steps]) => `- ${label}：${steps}`)].join('\n')
+  if (!plain(html).includes(plain(comparison)) || !homeMd.includes(comparisonMd)) {
+    problems.push('homepage workflow comparison missing or out of order in index.html / index.md')
+  }
+  const lines = homeMd.split('\n')
+  for (const { href, title, excerpt, detail } of reading.items) {
+    const row = plain(rows.find((r) => r.includes(`href="${href}"`)) ?? '')
+    const line = lines.find((s) => s.includes(`[${title}](${SITE_HOST}${href})`)) ?? ''
+    if (![title, excerpt, detail].every((s) => row.includes(plain(s)) && line.includes(s))) {
+      problems.push(`recommendation missing or inconsistent in index.html / index.md: ${href}`)
+    }
+  }
+}
+
 // .md 副本存在性 + 自足性：副本内的相对链接/图片，以及指向本站的绝对链接
 // （生成式首页副本与目录改写都输出 host 绝对 URL），都必须在 dist 内可达。
 // 围栏与行内代码里的语法示例由 markdown 解析天然排除在校验之外。
-const MD = await createMarkdownRenderer(path.resolve(HERE, '..'))
 const extractLinks = (raw) => {
   const found = []
   const walk = (tokens) => {
@@ -136,7 +273,9 @@ for (const p of pages) {
 // 时 classifyHref 直接判违规）；站内绝对链接照常在 dist 内校验。
 const llmsFullPath = path.join(DIST, 'llms-full.txt')
 if (fs.existsSync(llmsFullPath)) {
-  checkLinks(fs.readFileSync(llmsFullPath, 'utf8'), null, '/llms-full.txt')
+  const full = fs.readFileSync(llmsFullPath, 'utf8')
+  if (!full.includes(homeMd)) problems.push('homepage differs between index.md and llms-full.txt')
+  checkLinks(full, null, '/llms-full.txt')
 }
 
 // 代码完整性：构建期链接改写是逐行正则实现，理论上存在把缩进代码块/复杂
