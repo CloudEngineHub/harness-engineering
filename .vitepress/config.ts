@@ -19,6 +19,7 @@ import { HOME_TITLE, homeMarkdown } from './theme/home-copy.mjs'
 // @ts-ignore — 与首页数据加载器共用构建期数据
 import { computeHomeData, readingTime } from './theme/home-data.mjs'
 import { createShareCards } from './share-cards.mjs'
+import { inlineLabs } from './article-labs.mjs'
 
 const HOST = SITE_HOST
 const REPO_URL = 'https://github.com/deusyu/harness-engineering'
@@ -539,6 +540,12 @@ const IMAGE_EXT_RE = /\.(png|jpe?g|gif|svg|webp|avif)$/i
  *     根相对路由补上 host。
  */
 function transformCopy(pageRel: string, raw: string, absolute = false): string {
+  // 纯文本副本保留实验问题和可直达的入口。
+  const lab = inlineLabs.find(({ route }) => pageRel === `${route}.md`)
+  if (lab) {
+    raw = raw.replace(new RegExp(`^<${lab.component} />$`, 'm'),
+      `[动手试试 · ${lab.question}](${HOST}/${lab.route}#${lab.id}) ${lab.description}`)
+  }
   return mapMarkdownLinks(raw, (kind: 'image' | 'link' | 'def', href: string) => {
     const c = classifyLink(pageRel, href)
     const asImage = kind === 'image' || (kind === 'def' && c.kind === 'github' && IMAGE_EXT_RE.test(c.rel))

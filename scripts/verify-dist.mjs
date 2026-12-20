@@ -22,6 +22,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { computeHomeData } from '../.vitepress/theme/home-data.mjs'
 import { homeCopy } from '../.vitepress/theme/home-copy.mjs'
+import { inlineLabs } from '../.vitepress/article-labs.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const { collectPages, collectPublishedPages, SITE_HOST } = await import(
@@ -91,6 +92,10 @@ for (const file of actual) {
   if (articles.has(file)) {
     if (!/class="[^"]*\bbook-head\b/.test(html)) problems.push(`reader missing from static article: ${file}`)
     if (html.match(/<h1\b/g)?.length !== 1) problems.push(`expected a single static article title: ${file}`)
+  }
+  const lab = inlineLabs.find(({ route }) => file === `${route}.html`)
+  if (lab && !html.includes(`id="${lab.id}"`)) {
+    problems.push(`inline experiment #${lab.id} missing from static article: ${file}`)
   }
   if (file === 'index.html') checkHome(source, html)
 }
@@ -266,7 +271,10 @@ for (const p of pages) {
     problems.push(`page has no same-path markdown copy: ${p.link} (expected /${copyRel})`)
     continue
   }
-  checkLinks(fs.readFileSync(copyAbs, 'utf8'), path.posix.dirname(copyRel), `/${copyRel}`)
+  const copy = fs.readFileSync(copyAbs, 'utf8')
+  const lab = inlineLabs.find(({ route }) => copyRel === `${route}.md`)
+  if (lab) checkLabLink(copy, copyRel, lab)
+  checkLinks(copy, path.posix.dirname(copyRel), `/${copyRel}`)
 }
 
 // llms-full.txt：合并文档没有所在目录，其中不允许任何相对链接（baseDir=null
@@ -275,7 +283,14 @@ const llmsFullPath = path.join(DIST, 'llms-full.txt')
 if (fs.existsSync(llmsFullPath)) {
   const full = fs.readFileSync(llmsFullPath, 'utf8')
   if (!full.includes(homeMd)) problems.push('homepage differs between index.md and llms-full.txt')
+  for (const lab of inlineLabs) checkLabLink(full, 'llms-full.txt', lab)
   checkLinks(full, null, '/llms-full.txt')
+}
+
+function checkLabLink(copy, file, { route, id, component }) {
+  if (copy.includes(`<${component}`) || !copy.includes(`](${SITE_HOST}/${route}#${id})`)) {
+    problems.push(`expected a readable link to #${id} in ${file}`)
+  }
 }
 
 // 代码完整性：构建期链接改写是逐行正则实现，理论上存在把缩进代码块/复杂

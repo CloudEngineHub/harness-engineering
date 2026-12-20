@@ -1,4 +1,4 @@
-import { defineComponent, h, onMounted, onUnmounted, watch } from 'vue'
+import { defineAsyncComponent, defineComponent, h, onMounted, onUnmounted, watch } from 'vue'
 import { useData, type Theme } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
 import HomeArchive from './HomeArchive.vue'
@@ -71,5 +71,9 @@ export default {
   }),
   enhanceApp({ app }) {
     app.component('HomeArchive', HomeArchive)
+    app.component('DelegationLab', defineAsyncComponent(() => import('./DelegationLab.vue')))
+    app.component('EvaluationLab', defineAsyncComponent(() => import('./EvaluationLab.vue')))
+    app.component('HandoffLab', defineAsyncComponent(() => import('./HandoffLab.vue')))
+    app.component('ReinLab', defineAsyncComponent(() => import('./ReinLab.vue')))
   },
 } satisfies Theme
